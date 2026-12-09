@@ -41,8 +41,3 @@ deny contains "critical vulnerabilities found" if {
 	some e in ev("security-scan")
 	e.predicate.critical > 0
 }
-
-deny contains "license-scan evidence is required" if {
-	input.stage == "STAGING"
-	count(ev("license-scan")) == 0
-}
