@@ -2,3 +2,4 @@
 # The pipeline reads THIS file from the PR's BASE branch, so a PR cannot add its own signer.
 # <email> <key-type> <public-key>
 attendee@lab ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHaiUrB/EkQ44kb73f1LKBwOrYT0/FBNlaIPb0rUp5IE attendee@lab
+attendee@lab ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIGbAhqXTZPuHJpVRNGPiGc5R93zLlOj5VisBC8EeIWC attendee@lab
