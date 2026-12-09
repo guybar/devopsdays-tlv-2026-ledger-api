@@ -108,6 +108,67 @@ jobs:
             security-scan \
             reports/security-scan.json
 
+      - name: Install OPA
+        run: |
+          curl -fsSL -o /usr/local/bin/opa \
+            https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static
+          chmod +x /usr/local/bin/opa
+          opa version
+
+      - name: Collect the evidence the platform holds
+        env:
+          TREE: ${{ steps.identity.outputs.tree }}
+        run: |
+          scripts/gate/collect.sh \
+            "${{ steps.identity.outputs.image-path }}" \
+            "${{ steps.stage.outputs.stage }}" \
+            reports/gate-input.json
+
+      - name: Promotion gate
+        id: gate
+        run: scripts/gate/decide.sh reports/gate-input.json
+
+      # Runs only when the gate denied. The job stays failed - this step just explains why
+      # on the run summary, next to the decision table decide.sh already wrote there.
+      - name: Explain the gate denial
+        if: failure() && steps.gate.outcome == 'failure'
+        run: |
+          STAGE="${{ steps.stage.outputs.stage }}"
+          case "$STAGE" in
+            DEV)     NEEDS="unit-test" ;;
+            STAGING) NEEDS="security-scan" ;;
+            *)       NEEDS="(no policy is defined for this stage)" ;;
+          esac
+          {
+            echo ""
+            echo "### Why this promotion was blocked"
+            echo ""
+            echo "The gate asked the platform which signed evidence is attached to the artifact, then"
+            echo "evaluated \`policy/gate.rego\` over it. Promotion to \`${STAGE}\` requires"
+            echo "**${NEEDS}** evidence that is signature-verified AND that reports a pass. The reasons"
+            echo "listed above are the policy's own words; each one is a separate unmet requirement:"
+            echo ""
+            echo "- *requires ... and the platform has none* - no such evidence is attached, or its"
+            echo "  signature could not be verified, which the gate treats the same way."
+            echo "- *unusable* - the evidence is there and signed, but its predicate does not carry the"
+            echo "  numbers the policy reads, so the gate cannot conclude it passed."
+            echo "- *reports N failed / 0 tests / none passed / N critical* - the evidence is trustworthy"
+            echo "  and the gate read it: it says this artifact does not meet the bar for \`${STAGE}\`."
+            echo ""
+            echo "- Artifact: \`${{ steps.identity.outputs.image-path }}\`"
+            echo "- Tree: \`${{ steps.identity.outputs.tree }}\`"
+            echo "- Verified evidence found on it, and what it reports:"
+            jq -r '[ .evidence[] | select(.verified == true) ] as $e
+                   | if ($e | length) == 0 then "  - none"
+                     else ($e[] | "  - `\(.kind)`: \(.predicate // {} | tojson)") end' \
+              reports/gate-input.json
+            echo ""
+            echo "Nothing is rebuilt to fix this. Evidence is produced where the work happens:"
+            echo "\`unit-test\` evidence comes from \`pr.yml\` running the tests, \`security-scan\`"
+            echo "evidence from the scan step in this workflow. Make that evidence land on this"
+            echo "artifact, then push again."
+          } >> $GITHUB_STEP_SUMMARY
+
       - name: Promote to ${{ steps.stage.outputs.stage }}
         run: |
           scripts/promote/promote.sh \
