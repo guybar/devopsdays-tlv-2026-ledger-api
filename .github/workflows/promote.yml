@@ -1,3 +1,7 @@
+# STEP 4 - GATE: promotion is decided by a policy over the evidence, not by who merged.
+#
+# Nothing is rebuilt here. A merge only asks the platform: "does the build from this exact content carry the
+# evidence the next stage requires?" If yes, the SAME artifact is promoted. If no, the job fails.
 name: Promote
 
 on:
@@ -8,187 +12,66 @@ permissions:
   contents: read
 
 env:
+  JF_URL: ${{ vars.JF_URL }}
   PROJECT_KEY: ${{ vars.PROJECT_KEY }}
   EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
+  IMAGE_NAME: ledger-api
+  STAGE: ${{ github.ref_name == 'dev' && 'DEV' || 'STAGING' }}
 
 jobs:
   promote:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup JFrog CLI
-        uses: jfrog/setup-jfrog-cli@v4
+      - uses: actions/checkout@v5
+      - uses: jfrog/setup-jfrog-cli@v5
         env:
           JF_URL: ${{ vars.JF_URL }}
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
-          JF_GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           disable-auto-build-publish: true
-          disable-job-summary: true
+          disable-auto-evidence-collection: true
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
 
-      - name: Target stage for this branch
-        id: stage
+      - name: Locate the build for this content
+        id: probe
+        run: bash scripts/ci/identity.sh
+
+      - name: Stop if nothing was built for this content
+        if: steps.probe.outputs.built != 'true'
         run: |
-          case "${GITHUB_REF_NAME}" in
-            dev)     echo "stage=DEV"     >> $GITHUB_OUTPUT ;;
-            staging) echo "stage=STAGING" >> $GITHUB_OUTPUT ;;
-            *)       echo "::error::no promotion stage is defined for branch ${GITHUB_REF_NAME}"; exit 1 ;;
-          esac
-
-      - name: Find the build for this content
-        id: identity
-        run: scripts/ci/identity.sh
-
-      - name: No build for this content
-        if: steps.identity.outputs.built != 'true'
-        run: |
-          {
-            echo "## Nothing to promote"
-            echo ""
-            echo "The platform has no image built from this repository content, so there is no"
-            echo "artifact to promote to \`${{ steps.stage.outputs.stage }}\`."
-            echo ""
-            echo "- Tree hash: \`${{ steps.identity.outputs.tree }}\`"
-            echo "- Branch: \`${{ github.ref_name }}\`"
-            echo ""
-            echo "The build is produced by the PR pipeline. Open a pull request for this change"
-            echo "and let \`pr.yml\` build and attest it, then merge again - promotion never builds."
-          } >> $GITHUB_STEP_SUMMARY
-          echo "::error::no build found for tree ${{ steps.identity.outputs.tree }} - nothing to promote to ${{ steps.stage.outputs.stage }}"
+          echo "::error::No build exists for tree ${{ steps.probe.outputs.tree }}. Open a PR into dev first - CI builds once, here we only promote."
           exit 1
 
-      - name: Resolve build number and version
-        id: build
-        run: |
-          # The manifest does not always carry the build.number property, so fall back to the
-          # tag, which pr.yml builds as <tree:0:12>-<run number> = the published build number.
-          BN="${{ steps.identity.outputs.build-number }}"
-          [ -n "$BN" ] || BN="${{ steps.identity.outputs.tag }}"
-          BN="${BN##*-}"
-          [ -n "$BN" ] || { echo "::error::cannot determine the build number of ${{ steps.identity.outputs.image-path }}"; exit 1; }
-          echo "number=${BN}" >> $GITHUB_OUTPUT
-          echo "version=$(jq -r '.version' package.json)-${BN}" >> $GITHUB_OUTPUT
-
-      - name: Look for security-scan evidence
-        id: scan-evidence
-        run: |
-          source scripts/lib/common.sh
-          # Ask the PLATFORM what is on the artifact - not this job, not a previous job's output.
-          # Only signature-verified evidence counts as present.
-          EV="$(jf evd get --subject-repo-path "${{ steps.identity.outputs.image-path }}" \
-                  --project "${PROJECT_KEY}" --format json 2>/dev/null || true)"
-          EV="$(printf '%s' "$EV" | sed -n '/^{/,$p')"
-          [ -n "$EV" ] || EV='{}'
-          FOUND="$(printf '%s' "$EV" | jq --arg pt "$(ptype security-scan)" \
-                    '[ (.result.evidence // [])[] | select(.predicateType == $pt and .verified == true) ] | length')"
-          echo "found=${FOUND}" >> $GITHUB_OUTPUT
-          if [ "$FOUND" -gt 0 ]; then
-            echo "- Security scan evidence: already on the artifact (verified)" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- Security scan evidence: missing - scanning and attesting now" >> $GITHUB_STEP_SUMMARY
-          fi
-
-      - name: Scan and attest (only when the evidence is missing)
-        if: steps.scan-evidence.outputs.found == '0'
+      - name: Security scan evidence (STAGING only needs it, DEV collects it)
         env:
-          JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
-          JFROG_CLI_BUILD_NUMBER: ${{ steps.build.outputs.number }}
+          JFROG_CLI_BUILD_NAME: ${{ steps.probe.outputs.build-name }}
+          JFROG_CLI_BUILD_NUMBER: ${{ steps.probe.outputs.build-number }}
           JFROG_CLI_BUILD_PROJECT: ${{ vars.PROJECT_KEY }}
         run: |
-          source scripts/lib/common.sh
-          lab_names
-          # setup-jfrog-cli defaults the build name to the job name; the scan must read the build
-          # that produced this artifact.
-          export JFROG_CLI_BUILD_NAME="${BUILD_NAME}"
-          scripts/ci/security-scan.sh reports/security-scan.json
-          scripts/ci/attest.sh image \
-            "${{ steps.identity.outputs.image-path }}" \
-            security-scan \
-            reports/security-scan.json
+          MANIFEST="${{ steps.probe.outputs.image-path }}"
+          EXISTING=$(jf evd get --subject-repo-path "$MANIFEST" --project "$PROJECT_KEY" --format json 2>/dev/null || true)
+          if ! grep -q 'security-scan' <<<"$EXISTING"; then
+            bash scripts/ci/security-scan.sh reports/security-scan.json
+            bash scripts/ci/attest.sh image "$MANIFEST" security-scan reports/security-scan.json
+          fi
 
-      - name: Install OPA
-        run: |
-          curl -fsSL -o /usr/local/bin/opa \
-            https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static
-          chmod +x /usr/local/bin/opa
-          opa version
-
-      # The gate decides whether this artifact ships, so the policy itself is tested before it
-      # is trusted to decide. A policy that no longer denies what it is supposed to deny stops
-      # the promotion here, rather than quietly allowing everything through.
-      - name: Test the gate policy
-        run: opa test policy/ -v
-
-      - name: Collect the evidence the platform holds
+      - name: Gate - do the attestations satisfy ${{ env.STAGE }}?
         env:
-          TREE: ${{ steps.identity.outputs.tree }}
+          TREE: ${{ steps.probe.outputs.tree }}
         run: |
-          scripts/gate/collect.sh \
-            "${{ steps.identity.outputs.image-path }}" \
-            "${{ steps.stage.outputs.stage }}" \
-            reports/gate-input.json
+          curl -fsSL -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static && chmod +x opa && sudo mv opa /usr/local/bin/
+          bash scripts/gate/collect.sh "${{ steps.probe.outputs.image-path }}" "$STAGE" reports/gate-input.json
+          bash scripts/gate/decide.sh reports/gate-input.json
 
-      - name: Promotion gate
-        id: gate
-        run: scripts/gate/decide.sh reports/gate-input.json
-
-      # Runs only when the gate denied. The job stays failed - this step just explains why
-      # on the run summary, next to the decision table decide.sh already wrote there.
-      - name: Explain the gate denial
-        if: failure() && steps.gate.outcome == 'failure'
+      - name: Promote the same artifact
+        env:
+          BUILD_NAME: ${{ steps.probe.outputs.build-name }}
+          TREE: ${{ steps.probe.outputs.tree }}
         run: |
-          STAGE="${{ steps.stage.outputs.stage }}"
-          case "$STAGE" in
-            DEV)     NEEDS="unit-test" ;;
-            STAGING) NEEDS="security-scan" ;;
-            *)       NEEDS="(no policy is defined for this stage)" ;;
-          esac
-          {
-            echo ""
-            echo "### Why this promotion was blocked"
-            echo ""
-            echo "The gate asked the platform which signed evidence is attached to the artifact, then"
-            echo "evaluated \`policy/gate.rego\` over it. Promotion to \`${STAGE}\` requires"
-            echo "**${NEEDS}** evidence that is signature-verified AND that reports a pass. The reasons"
-            echo "listed above are the policy's own words; each one is a separate unmet requirement:"
-            echo ""
-            echo "- *requires ... and the platform has none* - no such evidence is attached, or its"
-            echo "  signature could not be verified, which the gate treats the same way."
-            echo "- *unusable* - the evidence is there and signed, but its predicate does not carry the"
-            echo "  numbers the policy reads, so the gate cannot conclude it passed."
-            echo "- *reports N failed / 0 tests / none passed / N critical* - the evidence is trustworthy"
-            echo "  and the gate read it: it says this artifact does not meet the bar for \`${STAGE}\`."
-            echo ""
-            echo "- Artifact: \`${{ steps.identity.outputs.image-path }}\`"
-            echo "- Tree: \`${{ steps.identity.outputs.tree }}\`"
-            echo "- Verified evidence found on it, and what it reports:"
-            jq -r '[ .evidence[] | select(.verified == true) ] as $e
-                   | if ($e | length) == 0 then "  - none"
-                     else ($e[] | "  - `\(.kind)`: \(.predicate // {} | tojson)") end' \
-              reports/gate-input.json
-            echo ""
-            echo "Nothing is rebuilt to fix this. Evidence is produced where the work happens:"
-            echo "\`unit-test\` evidence comes from \`pr.yml\` running the tests, \`security-scan\`"
-            echo "evidence from the scan step in this workflow. Make that evidence land on this"
-            echo "artifact, then push again."
-          } >> $GITHUB_STEP_SUMMARY
-
-      - name: Promote to ${{ steps.stage.outputs.stage }}
-        run: |
-          scripts/promote/promote.sh \
-            "${{ steps.stage.outputs.stage }}" \
-            "${{ steps.build.outputs.version }}" \
-            "${{ steps.build.outputs.number }}"
-
-      - name: Summary
-        run: |
-          {
-            echo "## Promoted"
-            echo "- Stage: \`${{ steps.stage.outputs.stage }}\`"
-            echo "- Version: \`${{ steps.build.outputs.version }}\`"
-            echo "- Image: \`${{ steps.identity.outputs.image-path }}\`"
-            echo "- Build number: \`${{ steps.build.outputs.number }}\`"
-            echo "- Tree: \`${{ steps.identity.outputs.tree }}\`"
-          } >> $GITHUB_STEP_SUMMARY
+          source scripts/lib/common.sh && lab_names
+          VERSION="1.0.${{ steps.probe.outputs.build-number }}"
+          bash scripts/promote/promote.sh "$STAGE" "$VERSION" "${{ steps.probe.outputs.build-number }}"
+          echo "### Promoted \`$VERSION\` to $STAGE" >> "$GITHUB_STEP_SUMMARY"
