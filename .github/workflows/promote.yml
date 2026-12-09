@@ -115,6 +115,12 @@ jobs:
           chmod +x /usr/local/bin/opa
           opa version
 
+      # The gate decides whether this artifact ships, so the policy itself is tested before it
+      # is trusted to decide. A policy that no longer denies what it is supposed to deny stops
+      # the promotion here, rather than quietly allowing everything through.
+      - name: Test the gate policy
+        run: opa test policy/ -v
+
       - name: Collect the evidence the platform holds
         env:
           TREE: ${{ steps.identity.outputs.tree }}
