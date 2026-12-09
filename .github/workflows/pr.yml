@@ -8,6 +8,7 @@ permissions:
   contents: read
 
 env:
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
   EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
 
 jobs:
