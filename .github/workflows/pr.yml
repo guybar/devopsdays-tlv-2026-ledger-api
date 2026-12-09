@@ -107,7 +107,16 @@ jobs:
       - name: Push Docker image
         run: |
           TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
-          jf docker push ${{ vars.JF_HOST }}/${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api:${TAG}
+          IMAGE="${{ vars.JF_HOST }}/${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api:${TAG}"
+          docker push "$IMAGE"
+          # A BuildKit image exposes uncompressed diff IDs in the local store, so `jf docker push`
+          # cannot match the layers it just pushed ("No layer(s) was found") and publishes a build
+          # with no artifacts - which later fails promotion. Record the pushed manifest explicitly.
+          # The file must name the image WITH its tag plus the digest: <image>:<tag>@sha256:<...>
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE" | cut -d@ -f2)"
+          echo "${IMAGE}@${DIGEST}" > image-digest.txt
+          cat image-digest.txt
+          jf rt build-docker-create ${{ vars.PROJECT_KEY }}-docker-dev-local --image-file=image-digest.txt
 
       - name: Tag image with tree hash
         run: |
