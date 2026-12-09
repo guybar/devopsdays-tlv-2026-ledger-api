@@ -34,6 +34,13 @@ jobs:
         run: |
           echo "::error::No build exists for tree ${{ steps.probe.outputs.tree }}. promote.yml never builds - open a pull request so pr.yml builds this content first."
           exit 1
+      - name: Gate
+        env:
+          TREE: ${{ steps.probe.outputs.tree }}
+        run: |
+          curl -fsSL -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static && chmod +x opa && sudo mv opa /usr/local/bin/
+          bash scripts/gate/collect.sh "${{ steps.probe.outputs.image-path }}" "$STAGE" reports/gate-input.json
+          bash scripts/gate/decide.sh reports/gate-input.json
       - name: Promote the same build
         run: |
           BN="${{ steps.probe.outputs.build-number }}"
