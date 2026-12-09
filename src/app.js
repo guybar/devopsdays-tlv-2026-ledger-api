@@ -32,3 +32,4 @@ function createApp() {
 }
 
 module.exports = { createApp };
+// gate: content marker for step 4 scan
