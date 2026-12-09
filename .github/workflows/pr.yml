@@ -1,0 +1,165 @@
+name: PR
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
+
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    outputs:
+      tree: ${{ steps.identity.outputs.tree }}
+      built: ${{ steps.identity.outputs.built }}
+      image-path: ${{ steps.identity.outputs.image-path }}
+      build-name: ${{ steps.identity.outputs.build-name }}
+      build-number: ${{ steps.identity.outputs.build-number }}
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Setup JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          JF_GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-job-summary: true
+
+      - name: Check if already built
+        id: identity
+        run: |
+          scripts/ci/identity.sh
+          echo "## Identity probe" >> $GITHUB_STEP_SUMMARY
+          echo "- Tree: \`${{ steps.identity.outputs.tree }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Built: \`${{ steps.identity.outputs.built }}\`" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.identity.outputs.built }}" = "true" ]; then
+            echo "- Image: \`${{ steps.identity.outputs.image-path }}\`" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  build:
+    runs-on: ubuntu-latest
+    needs: identity
+    if: needs.identity.outputs.built != 'true'
+    env:
+      TREE: ${{ needs.identity.outputs.tree }}
+      NPM_REGISTRY: https://${{ vars.JF_HOST }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_REGISTRY_PATH: ${{ vars.JF_HOST }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
+      NPM_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+      JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          JF_GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-job-summary: true
+
+      - name: Set build name
+        run: |
+          source scripts/lib/common.sh
+          lab_names
+          echo "JFROG_CLI_BUILD_NAME=${BUILD_NAME}" >> $GITHUB_ENV
+          echo "JFROG_CLI_BUILD_NUMBER=${GITHUB_RUN_NUMBER}" >> $GITHUB_ENV
+          echo "JFROG_CLI_BUILD_PROJECT=${{ vars.PROJECT_KEY }}" >> $GITHUB_ENV
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Docker login
+        run: |
+          echo "${{ secrets.JF_ACCESS_TOKEN }}" | docker login ${{ vars.JF_HOST }} -u ${{ vars.JF_USER }} --password-stdin
+
+      - name: Build Docker image
+        run: |
+          TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          docker build --provenance=false \
+            --build-arg BASE_IMAGE=${{ vars.JF_HOST }}/${{ vars.PROJECT_KEY }}-docker/node:22-alpine \
+            -t ${{ vars.JF_HOST }}/${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api:${TAG} .
+
+      - name: Push Docker image
+        run: |
+          TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          jf docker push ${{ vars.JF_HOST }}/${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api:${TAG}
+
+      - name: Tag image with tree hash
+        run: |
+          TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          jf rt set-props "${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api/${TAG}/" "lab.source.tree=$TREE"
+
+      - name: Publish build info
+        run: jf rt build-publish
+
+      - name: Generate build identity attestation
+        run: |
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          scripts/ci/build-identity.sh reports/build-identity.json
+
+      - name: Generate unit test attestation
+        run: scripts/ci/junit-predicate.sh reports/junit.xml reports/unit-test.json
+
+      - name: Attest build identity
+        run: |
+          TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          scripts/ci/attest.sh image \
+            ${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api/${TAG}/manifest.json \
+            build-identity \
+            reports/build-identity.json
+
+      - name: Attest unit tests
+        run: |
+          TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          scripts/ci/attest.sh image \
+            ${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api/${TAG}/manifest.json \
+            unit-test \
+            reports/unit-test.json
+
+      - name: Summary
+        run: |
+          TAG="${TREE:0:12}-${GITHUB_RUN_NUMBER}"
+          BUILD_ID=$(jq -r '.build_id' reports/build-identity.json)
+          SIG_VERIFIED=$(jq -r '.signature_verified' reports/build-identity.json)
+          echo "## Build complete" >> $GITHUB_STEP_SUMMARY
+          echo "- Image: \`${{ vars.JF_HOST }}/${{ vars.PROJECT_KEY }}-docker-dev-local/ledger-api:${TAG}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Build ID: \`${BUILD_ID}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Signature verified: \`${SIG_VERIFIED}\`" >> $GITHUB_STEP_SUMMARY
+
+  skipped:
+    runs-on: ubuntu-latest
+    needs: identity
+    if: needs.identity.outputs.built == 'true'
+    steps:
+      - name: Already built
+        run: |
+          echo "## Build skipped" >> $GITHUB_STEP_SUMMARY
+          echo "This tree was already built:" >> $GITHUB_STEP_SUMMARY
+          echo "- Tree: \`${{ needs.identity.outputs.tree }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Image: \`${{ needs.identity.outputs.image-path }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Build: \`${{ needs.identity.outputs.build-name }}/${{ needs.identity.outputs.build-number }}\`" >> $GITHUB_STEP_SUMMARY
