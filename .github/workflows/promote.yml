@@ -1,0 +1,84 @@
+name: Promote
+
+on:
+  push:
+    branches: [dev, staging]
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          JF_GIT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-job-summary: true
+
+      - name: Target stage for this branch
+        id: stage
+        run: |
+          case "${GITHUB_REF_NAME}" in
+            dev)     echo "stage=DEV"     >> $GITHUB_OUTPUT ;;
+            staging) echo "stage=STAGING" >> $GITHUB_OUTPUT ;;
+            *)       echo "::error::no promotion stage is defined for branch ${GITHUB_REF_NAME}"; exit 1 ;;
+          esac
+
+      - name: Find the build for this content
+        id: identity
+        run: scripts/ci/identity.sh
+
+      - name: No build for this content
+        if: steps.identity.outputs.built != 'true'
+        run: |
+          {
+            echo "## Nothing to promote"
+            echo ""
+            echo "The platform has no image built from this repository content, so there is no"
+            echo "artifact to promote to \`${{ steps.stage.outputs.stage }}\`."
+            echo ""
+            echo "- Tree hash: \`${{ steps.identity.outputs.tree }}\`"
+            echo "- Branch: \`${{ github.ref_name }}\`"
+            echo ""
+            echo "The build is produced by the PR pipeline. Open a pull request for this change"
+            echo "and let \`pr.yml\` build and attest it, then merge again - promotion never builds."
+          } >> $GITHUB_STEP_SUMMARY
+          echo "::error::no build found for tree ${{ steps.identity.outputs.tree }} - nothing to promote to ${{ steps.stage.outputs.stage }}"
+          exit 1
+
+      - name: Promote to ${{ steps.stage.outputs.stage }}
+        run: |
+          # The manifest does not always carry the build.number property, so fall back to the
+          # tag, which pr.yml builds as <tree:0:12>-<run number> = the published build number.
+          BN="${{ steps.identity.outputs.build-number }}"
+          [ -n "$BN" ] || BN="${{ steps.identity.outputs.tag }}"
+          BN="${BN##*-}"
+          [ -n "$BN" ] || { echo "::error::cannot determine the build number of ${{ steps.identity.outputs.image-path }}"; exit 1; }
+          VERSION="$(jq -r '.version' package.json)-${BN}"
+          echo "VERSION=${VERSION}" >> $GITHUB_ENV
+          echo "BUILD_NUMBER=${BN}" >> $GITHUB_ENV
+          scripts/promote/promote.sh "${{ steps.stage.outputs.stage }}" "${VERSION}" "${BN}"
+
+      - name: Summary
+        run: |
+          {
+            echo "## Promoted"
+            echo "- Stage: \`${{ steps.stage.outputs.stage }}\`"
+            echo "- Version: \`${VERSION}\`"
+            echo "- Image: \`${{ steps.identity.outputs.image-path }}\`"
+            echo "- Build number: \`${BUILD_NUMBER}\`"
+            echo "- Tree: \`${{ steps.identity.outputs.tree }}\`"
+          } >> $GITHUB_STEP_SUMMARY
