@@ -1,0 +1,48 @@
+# STEP 7 - GATED RELEASE: verify, release the same artifact, run the (mock) deploy.
+# Runs on a release tag. Verifies that the evidence - including the release approval - satisfies PROD,
+# releases the same artifact, then runs the (mock) deployment.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  JF_URL: ${{ vars.JF_URL }}
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  IMAGE_NAME: ledger-api
+  STAGE: PROD
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - id: probe
+        run: bash scripts/ci/identity.sh
+      - name: Gate - is the release approved?
+        env:
+          TREE: ${{ steps.probe.outputs.tree }}
+        run: |
+          [ "${{ steps.probe.outputs.built }}" = "true" ] || { echo "::error::no build for this content"; exit 1; }
+          curl -fsSL -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static && chmod +x opa && sudo mv opa /usr/local/bin/
+          bash scripts/gate/collect.sh "${{ steps.probe.outputs.image-path }}" PROD reports/gate-input.json
+          bash scripts/gate/decide.sh reports/gate-input.json
+      - name: Release the same artifact
+        env:
+          BUILD_NAME: ${{ steps.probe.outputs.build-name }}
+        run: |
+          source scripts/lib/common.sh && lab_names
+          bash scripts/promote/promote.sh PROD "1.0.${{ steps.probe.outputs.build-number }}" "${{ steps.probe.outputs.build-number }}"
+      - name: Deploy (mock)
+        run: bash scripts/mock-cd.sh "${{ steps.probe.outputs.image-path }}" production
