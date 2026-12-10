@@ -41,3 +41,22 @@ deny contains "critical vulnerabilities found" if {
 	some e in ev("security-scan")
 	e.predicate.critical > 0
 }
+
+# PROD (release): an approval attestation is mandatory
+deny contains "no verified release-approval evidence" if {
+	input.stage == "PROD"
+	count(ev("release-approval")) == 0
+}
+
+independent_approval if {
+	some a in ev("release-approval")
+	some b in ev("build-identity")
+	a.predicate.approver != b.predicate.actor
+}
+
+# an approval by the author does not count; one independent approval is enough
+deny contains "release approver is also the author (need an independent approval)" if {
+	input.stage == "PROD"
+	count(ev("release-approval")) > 0
+	not independent_approval
+}
