@@ -1,5 +1,5 @@
-# STEP 3 - PROMOTE: move the SAME artifact to DEV / STAGING.
-# (No gate yet: anything built can be promoted. Step 4 fixes that.)
+# STEP 4 - GATE (part 1): promotion is decided by a policy over the evidence, not by who merged.
+# No security scan is attached yet, so STAGING will be DENIED (missing evidence fails closed). Part 2 adds the scan.
 #
 # Nothing is rebuilt here. A merge only asks the platform: "does the build from this exact content carry the
 # evidence the next stage requires?" If yes, the SAME artifact is promoted. If no, the job fails.
@@ -33,6 +33,8 @@ jobs:
         with:
           disable-auto-build-publish: true
           disable-auto-evidence-collection: true
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
 
       - name: Locate the build for this content
         id: probe
@@ -43,6 +45,14 @@ jobs:
         run: |
           echo "::error::No build exists for tree ${{ steps.probe.outputs.tree }}. Open a PR into dev first - CI builds once, here we only promote."
           exit 1
+
+      - name: Gate - do the attestations satisfy ${{ env.STAGE }}?
+        env:
+          TREE: ${{ steps.probe.outputs.tree }}
+        run: |
+          curl -fsSL -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static && chmod +x opa && sudo mv opa /usr/local/bin/
+          bash scripts/gate/collect.sh "${{ steps.probe.outputs.image-path }}" "$STAGE" reports/gate-input.json
+          bash scripts/gate/decide.sh reports/gate-input.json
 
       - name: Promote the same artifact
         env:
