@@ -1,4 +1,4 @@
-# STEP 1 - BUILD ONCE: build, test and publish the image only when the content is new.
+# STEP 2 - ATTEST: the build identity and the unit-test results are signed and stored ON the artifact.
 #
 # Branch flow:  feature  ->  dev  ->  staging  ->  main
 #
@@ -66,7 +66,7 @@ jobs:
 
   # ---------------------------------------------------------------------------------------------------
   build:
-    name: Build, test & publish
+    name: Build, test & attest
     needs: [identity]
     # CONTENT GATE: skipped when the platform already holds this exact tree. Same answer, slower.
     if: needs.identity.outputs.built != 'true'
@@ -77,6 +77,7 @@ jobs:
       NPM_REGISTRY: ${{ vars.JF_URL }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
       NPM_REGISTRY_PATH: ${{ vars.JF_HOST }}/artifactory/api/npm/${{ vars.PROJECT_KEY }}-npm/
       NPM_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+      JFROG_CLI_SIGNING_KEY: ${{ secrets.JFROG_CLI_SIGNING_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -135,6 +136,18 @@ jobs:
           jf rt set-props "${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/" "lab.source.tree=${TREE}"
           jf rt build-publish
 
+      - name: Build identity
+        id: identity
+        run: bash scripts/ci/build-identity.sh reports/build-identity.json
+
+      - name: Attest build identity and unit tests
+        run: |
+          MANIFEST="${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/manifest.json"
+          jf rt set-props "${DOCKER_DEV_LOCAL}/${IMAGE_NAME}/${IMAGE_TAG}/" "lab.build.id=${{ steps.identity.outputs.build-id }}"
+          bash scripts/ci/junit-predicate.sh reports/junit.xml reports/unit-test.json
+          bash scripts/ci/attest.sh image "$MANIFEST" build-identity reports/build-identity.json
+          bash scripts/ci/attest.sh image "$MANIFEST" unit-test reports/unit-test.json
+
       - name: Summary
         run: |
           {
@@ -143,6 +156,8 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| image | \`${DOCKER_DEV_LOCAL}/${IMAGE_NAME}:${IMAGE_TAG}\` |"
+            echo "| build id | \`${{ steps.identity.outputs.build-id }}\` |"
+            echo "| commit signature verified | **${{ steps.identity.outputs.signature-verified }}** |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------------------------------
