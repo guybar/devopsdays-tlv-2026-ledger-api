@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  JF_URL: ${{ vars.JF_URL }}
+  PROJECT_KEY: ${{ vars.PROJECT_KEY }}
+  EVIDENCE_KEY_ALIAS: ${{ vars.EVIDENCE_KEY_ALIAS }}
+  IMAGE_NAME: ledger-api
+  STAGE: PROD
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jfrog/setup-jfrog-cli@v5
+        env:
+          JF_URL: ${{ vars.JF_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        with:
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      - name: Find the build for this content
+        id: probe
+        run: bash scripts/ci/identity.sh
+      - name: Stop if there is no build
+        if: steps.probe.outputs.built != 'true'
+        run: |
+          echo "::error::No build found for this content (tree ${{ steps.probe.outputs.tree }}). Nothing to release."
+          exit 1
+      - name: Gate
+        env:
+          TREE: ${{ steps.probe.outputs.tree }}
+        run: |
+          curl -fsSL -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static && chmod +x opa && sudo mv opa /usr/local/bin/
+          bash scripts/gate/collect.sh "${{ steps.probe.outputs.image-path }}" "$STAGE" reports/gate-input.json
+          bash scripts/gate/decide.sh reports/gate-input.json
+      - name: Release the same build
+        run: |
+          VERSION="1.0.${{ steps.probe.outputs.build-number }}"
+          bash scripts/promote/promote.sh "$STAGE" "$VERSION" "${{ steps.probe.outputs.build-number }}"
+      - name: Mock deployment
+        run: bash scripts/mock-cd.sh "${{ steps.probe.outputs.image-path }}" production
+      - name: Summary
+        run: |
+          {
+            echo "### Release"
+            echo "| | |"; echo "|---|---|"
+            echo "| tag | ${GITHUB_REF_NAME} |"
+            echo "| stage | **${STAGE}** |"
+            echo "| build | ${{ steps.probe.outputs.build-number }} |"
+            echo "| version | 1.0.${{ steps.probe.outputs.build-number }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
