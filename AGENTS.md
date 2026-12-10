@@ -9,3 +9,4 @@ Non-negotiable:
 4. **Fail closed.** Missing evidence is a deny.
 5. No public registries: dependencies and base images come through the Artifactory virtual repos.
 6. Deployments are mocked: `scripts/mock-cd.sh` only prints.
+7. **Never print secrets.** Do not open, `cat` or `grep` `lab.env` and never echo token variables; check that a variable is set with `[ -n "$VAR" ]`.
