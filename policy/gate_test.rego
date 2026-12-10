@@ -43,3 +43,15 @@ test_r5_deny_critical if "security scan reports critical findings" in gate.deny 
 test_r5_dev_not_required if gate.allow with input as mk("DEV", good)
 test_r5_high_does_not_block if gate.allow with input as mk("STAGING", array.concat(good, [ss(0, 5)]))
 test_missing_all_denies if not gate.allow with input as mk("DEV", [])
+
+# rule 6 (PROD only)
+ra(role) := {"kind": "release-approval", "verified": true, "signer": "s", "predicate": {"approver": "x", "role": role, "ticket": "CHG1"}}
+
+test_r6_allow if gate.allow with input as mk("PROD", array.concat(good, [ra("Release Manager")]))
+test_r6_deny_missing if "no verified release-approval evidence" in gate.deny with input as mk("PROD", good)
+test_r6_deny_wrong_role if "no release-approval by the required role (Release Manager)" in gate.deny with input as mk("PROD", array.concat(good, [ra("Developer")]))
+test_r6_wrong_role_denies if not gate.allow with input as mk("PROD", array.concat(good, [ra("Developer")]))
+test_r6_wrong_then_correct_allows if gate.allow with input as mk("PROD", array.concat(good, [ra("Developer"), ra("Release Manager")]))
+test_r6_unverified_approval_denies if not gate.allow with input as mk("PROD", array.concat(good, [object.union(ra("Release Manager"), {"verified": false})]))
+test_r6_dev_not_required if gate.allow with input as mk("DEV", good)
+test_r6_staging_not_required if gate.allow with input as mk("STAGING", array.concat(good, [ss(0, 0)]))
